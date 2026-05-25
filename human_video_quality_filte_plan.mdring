@@ -1,0 +1,540 @@
+# 人类视频质量自动筛选系统 —— 详细研究计划
+
+## 项目一句话描述
+
+针对京东等大厂采集的大量人类操作视频，设计一套**不需要动作标签、不需要机器人实际运行**的双维度视频质量评估方法，自动筛选出对机器人策略训练最有价值的视频子集，用更少数据达到更好的策略训练效果。
+
+---
+
+## 背景说明（给Claude Code的上下文）
+
+### 什么是人类视频
+就是人用手操作物体的视频，比如抓杯子、拧瓶盖、整理货物。这类视频没有机器人动作标签（不知道机械臂应该移动多少度），只有视觉内容。
+
+### 什么是策略训练
+用这些视频训练一个神经网络，让机器人学会执行类似的操作任务。用的方法是模仿学习（Imitation Learning），具体框架是ACT（Action Chunking Transformer）或Diffusion Policy。
+
+### 核心问题
+视频质量参差不齐：有的视频演示者操作很流畅、任务完成得很好；有的视频操作抖动、任务没完成或进展很慢。现在全部混在一起训练，效果不好。我们要自动找出好视频。
+
+### 两个质量维度
+- **维度一：任务进度质量**——这段视频里，任务是否在稳定向目标推进？用GVL工具评估。
+- **维度二：运动流畅质量**——演示者的手部运动是否流畅、稳定、熟练？用手部关键点轨迹评估。
+
+---
+
+## 项目整体结构
+
+```
+human_video_quality/
+├── data/
+│   ├── raw_videos/          # 原始人类视频（mp4格式）
+│   ├── processed/           # 处理后的中间结果
+│   │   ├── frames/          # 视频抽帧结果
+│   │   ├── hand_keypoints/  # 手部关键点轨迹
+│   │   └── scores/          # 各维度质量分数
+│   └── filtered/            # 筛选后的视频子集
+├── src/
+│   ├── step1_frame_extraction.py    # 第一步：视频抽帧
+│   ├── step2_gvl_scoring.py         # 第二步：GVL任务进度打分
+│   ├── step3_motion_scoring.py      # 第三步：运动流畅度打分
+│   ├── step4_combine_scores.py      # 第四步：合并分数，生成排名
+│   ├── step5_filter_dataset.py      # 第五步：按分数筛选数据集
+│   ├── step6_train_policy.py        # 第六步：用筛选数据训练策略
+│   └── step7_evaluate.py            # 第七步：评估策略性能
+├── configs/
+│   └── config.yaml          # 所有参数配置
+├── notebooks/
+│   └── analysis.ipynb       # 分析和可视化
+└── results/
+    └── scores_summary.csv   # 所有视频的分数汇总表
+```
+
+---
+
+## 第一步：视频预处理与抽帧（预计2-3天）
+
+### 目标
+把原始mp4视频转换成可以送入模型的帧序列。
+
+### 输入
+- `data/raw_videos/` 目录下的mp4视频文件
+- 每个视频文件名建议格式：`task001_demo001.mp4`，即任务编号_演示编号
+
+### 输出
+- `data/processed/frames/{video_id}/` 目录，包含该视频的所有帧（jpg格式）
+- `data/processed/metadata.json`，记录每个视频的基本信息
+
+### 具体代码任务
+
+**文件：`src/step1_frame_extraction.py`**
+
+需要实现以下功能：
+
+1. 遍历 `data/raw_videos/` 下所有mp4文件
+2. 对每个视频：
+   - 读取视频基本信息：总帧数、帧率、分辨率、时长
+   - 按固定间隔抽帧，抽帧率设为2fps（每秒抽2帧），即每0.5秒抽一帧
+   - 将帧保存为jpg，文件名格式：`frame_0001.jpg`, `frame_0002.jpg`...
+   - 把帧resize到统一分辨率：448×448（GVL要求）
+3. 把所有视频的元信息写入 `data/processed/metadata.json`，格式如下：
+
+```json
+{
+  "task001_demo001": {
+    "video_path": "data/raw_videos/task001_demo001.mp4",
+    "total_frames": 240,
+    "fps": 30,
+    "duration_seconds": 8.0,
+    "extracted_frames": 16,
+    "frame_dir": "data/processed/frames/task001_demo001/",
+    "task_description": "pick up the red cup and place it on the plate"
+  }
+}
+```
+
+4. 每个视频还需要一个对应的任务描述文本（task_description），这个描述用于后面的GVL打分。任务描述从一个单独的 `task_descriptions.json` 文件读取，格式为 `{video_id: "task description"}`。
+
+### 依赖库
+```
+pip install opencv-python pillow tqdm
+```
+
+### 注意事项
+- 视频数量可能很多（几百到几千个），要加进度条（用tqdm）
+- 要处理视频损坏或无法读取的情况，跳过并记录错误日志
+- 帧文件夹如果已存在则跳过，支持断点续传
+
+---
+
+## 第二步：GVL任务进度打分（预计3-5天）
+
+### 背景说明
+GVL（Generative Value Learning）是一个2025年的方法，它用大型视觉语言模型（Gemini）来判断一段视频里任务完成了多少。
+
+具体做法：把视频的帧打乱顺序，问模型"这一帧对应任务完成进度是多少（0到100）"。如果模型能正确判断每帧的进度，说明它理解了任务的推进过程。
+
+对我们来说，GVL打出的**进度曲线形状**就是质量信号：好视频的进度曲线应该是单调递增的（任务在持续推进）；差视频的进度曲线会来回抖动或者停滞不前。
+
+### 输入
+- `data/processed/frames/{video_id}/` 各视频的帧
+- `data/processed/metadata.json` 里的任务描述
+
+### 输出
+- `data/processed/scores/gvl_raw/{video_id}.json`，每个视频的原始GVL输出
+- `data/processed/scores/gvl_scores.json`，每个视频的最终GVL质量分（一个0到1之间的数）
+
+### 具体代码任务
+
+**文件：`src/step2_gvl_scoring.py`**
+
+#### 2.1 调用Gemini API
+
+使用Google的Gemini 1.5 Pro API（或Gemini 2.0 Flash，更便宜）。
+
+API调用方式（Python）：
+```python
+import google.generativeai as genai
+import base64
+
+genai.configure(api_key="YOUR_GEMINI_API_KEY")
+model = genai.GenerativeModel('gemini-1.5-pro')
+```
+
+#### 2.2 构建Prompt
+
+对每个视频，从其抽取的帧中随机采样8帧（不是按顺序，是随机打乱顺序），把这8帧和任务描述一起发给Gemini。
+
+Prompt模板：
+```
+你是一个机器人任务进度评估专家。
+
+任务描述：{task_description}
+
+我给你展示了这个任务执行过程中的8个视频帧（顺序是随机打乱的，不是时间顺序）。
+
+请对每一帧评估：在这一帧中，任务完成了百分之几？
+- 0表示任务刚刚开始，什么都没做
+- 100表示任务已经完全完成
+
+请严格按照以下JSON格式输出，不要有任何其他文字：
+{
+  "frame_scores": [分数1, 分数2, 分数3, 分数4, 分数5, 分数6, 分数7, 分数8],
+  "reasoning": "简短说明你的判断依据"
+}
+```
+
+#### 2.3 计算GVL质量分
+
+拿到8帧的进度分数之后，需要把这些分数转化成一个最终的视频质量分。
+
+步骤：
+1. 把8帧按**原始时间顺序**排列（注意：发给模型时是打乱的，但我们知道每帧原本的时间位置）
+2. 计算进度曲线的**单调性得分**：如果曲线完全单调递增，得1分；如果来回抖动，得分低
+   - 具体公式：计算相邻帧之间进度差值，正差值（进步）算作好，负差值（退步）算作差
+   - `monotonicity_score = (正差值数量) / (总差值数量)`
+3. 计算进度曲线的**总进展得分**：最后一帧的进度分 - 第一帧的进度分，归一化到0-1
+   - `progress_score = (last_frame_score - first_frame_score) / 100`
+4. 最终GVL质量分 = `0.6 × monotonicity_score + 0.4 × progress_score`
+
+#### 2.4 注意事项
+- API有速率限制，每次调用之间加1秒延迟
+- API调用失败要重试（最多3次），失败超过3次则记录为无效，跳过
+- 已经打过分的视频不重复调用（断点续传），检查 `gvl_raw/` 目录
+- 估算成本：Gemini 1.5 Pro大约每1000个视频花费10-30美元，可先用Gemini Flash测试（便宜10倍）
+
+#### 2.5 输出格式
+```json
+// gvl_scores.json
+{
+  "task001_demo001": {
+    "gvl_quality_score": 0.82,
+    "monotonicity_score": 0.875,
+    "progress_score": 0.72,
+    "frame_scores_ordered": [5, 18, 35, 52, 61, 74, 85, 92],
+    "valid": true
+  }
+}
+```
+
+---
+
+## 第三步：运动流畅度打分（预计3-4天）
+
+### 背景说明
+一个好的操作演示，演示者的手部运动应该是流畅、稳定、有目的性的，不应该有大量抖动、突然停顿、或者来回重复的动作。
+
+我们用MediaPipe提取视频中每一帧的手部关键点坐标（21个关键点），然后分析这些关键点随时间的变化，计算运动的流畅度。
+
+**不需要知道动作标签，只用视频本身的视觉信息。**
+
+### 输入
+- `data/processed/frames/{video_id}/` 各视频的帧（按时间顺序的完整帧，不是打乱的）
+
+### 输出
+- `data/processed/hand_keypoints/{video_id}.npy`，每帧的手部关键点坐标，shape为`(num_frames, 21, 2)`
+- `data/processed/scores/motion_scores.json`，每个视频的运动质量分
+
+### 具体代码任务
+
+**文件：`src/step3_motion_scoring.py`**
+
+#### 3.1 提取手部关键点
+
+使用MediaPipe Hands库：
+```python
+import mediapipe as mp
+import numpy as np
+
+mp_hands = mp.solutions.hands
+hands = mp_hands.Hands(
+    static_image_mode=False,
+    max_num_hands=2,
+    min_detection_confidence=0.5
+)
+```
+
+对每帧图像检测手部关键点，得到21个关键点的(x, y)坐标（归一化到0-1）。
+
+如果某帧检测不到手（比如手不在画面里），记为NaN，后处理时用线性插值填充。
+
+如果检测到两只手，取腕部（关键点0）距离画面中心更近的那只手的关键点。
+
+#### 3.2 计算三个运动指标
+
+**指标一：轨迹抖动度（Jitter）**
+
+计算腕部关键点（关键点0）位置的二阶差分（加速度），抖动越小越好。
+
+```python
+wrist_positions = keypoints[:, 0, :]  # shape: (num_frames, 2)
+velocity = np.diff(wrist_positions, axis=0)      # 一阶差分：速度
+acceleration = np.diff(velocity, axis=0)          # 二阶差分：加速度
+jitter = np.mean(np.linalg.norm(acceleration, axis=1))
+# jitter越小越好，需要归一化
+```
+
+归一化方法：在所有视频上计算jitter，用百分位数归一化（第95百分位作为最大值）。
+
+抖动质量分 = `1 - min(jitter / jitter_95th_percentile, 1.0)`
+
+**指标二：运动效率（Efficiency）**
+
+比较腕部实际走过的路径长度 vs. 起点到终点的直线距离。越接近直线越高效。
+
+```python
+total_path_length = np.sum(np.linalg.norm(velocity, axis=1))
+start_to_end_distance = np.linalg.norm(wrist_positions[-1] - wrist_positions[0])
+efficiency = start_to_end_distance / (total_path_length + 1e-6)
+# efficiency范围0-1，越大越好
+```
+
+**指标三：手部检测置信度（Detection Rate）**
+
+有多少帧成功检测到手部，检测不到说明手部不在画面内或者遮挡严重。
+
+```python
+detection_rate = valid_frames_count / total_frames_count
+# detection_rate范围0-1，越大越好
+```
+
+#### 3.3 合并三个指标
+
+```python
+motion_quality_score = (
+    0.4 × jitter_quality +
+    0.4 × efficiency +
+    0.2 × detection_rate
+)
+```
+
+#### 3.4 输出格式
+```json
+// motion_scores.json
+{
+  "task001_demo001": {
+    "motion_quality_score": 0.74,
+    "jitter_quality": 0.81,
+    "efficiency": 0.68,
+    "detection_rate": 0.93,
+    "valid": true
+  }
+}
+```
+
+### 依赖库
+```
+pip install mediapipe opencv-python numpy
+```
+
+---
+
+## 第四步：合并分数，生成视频排名（预计1天）
+
+### 目标
+把GVL分数和运动流畅度分数合并成一个最终质量分，对所有视频排名。
+
+### 具体代码任务
+
+**文件：`src/step4_combine_scores.py`**
+
+#### 4.1 读取两个分数文件
+读取 `gvl_scores.json` 和 `motion_scores.json`，合并到一个DataFrame里。
+
+#### 4.2 处理无效数据
+某些视频可能GVL打分失败或运动检测失败，标记为无效，在后续分析中排除。
+
+#### 4.3 分数归一化
+对GVL分数和运动分数分别做min-max归一化到[0,1]，消除量纲差异。
+
+#### 4.4 计算最终质量分
+```python
+final_score = 0.5 × gvl_quality_score_normalized + 0.5 × motion_quality_score_normalized
+```
+
+注意：0.5/0.5的权重是初始设定，后续消融实验需要测试不同权重组合（0.7/0.3，0.3/0.7，只用GVL，只用运动分）。
+
+#### 4.5 生成汇总表格
+
+输出 `results/scores_summary.csv`，列为：
+
+| video_id | task | gvl_score | motion_score | final_score | rank | percentile |
+|----------|------|-----------|--------------|-------------|------|------------|
+
+#### 4.6 生成分析图表（用matplotlib）
+
+图1：GVL分数和运动分数的散点图，看两者的相关性
+图2：最终分数的分布直方图
+图3：按任务分组的分数箱线图，看不同任务的质量分布
+
+---
+
+## 第五步：按分数筛选数据集（预计1天）
+
+### 目标
+按最终质量分排名，生成多个不同比例的筛选子集，用于后续实验对比。
+
+### 具体代码任务
+
+**文件：`src/step5_filter_dataset.py`**
+
+生成以下几个数据子集，每个子集包含对应比例的最高分视频：
+
+- `filtered/top30/`：前30%的视频
+- `filtered/top50/`：前50%的视频
+- `filtered/top70/`：前70%的视频
+- `filtered/all/`：全部视频（100%，作为基线）
+- `filtered/random30/`：随机选30%的视频（作为对照基线）
+- `filtered/gvl_only_top30/`：只用GVL分数筛选的前30%（消融实验）
+- `filtered/motion_only_top30/`：只用运动分数筛选的前30%（消融实验）
+
+每个子集目录下生成一个 `dataset_manifest.json`，记录该子集包含哪些视频，格式：
+```json
+{
+  "subset_name": "top30",
+  "total_videos": 300,
+  "selection_method": "top 30% by final_score",
+  "video_ids": ["task001_demo001", "task001_demo003", ...]
+}
+```
+
+---
+
+## 第六步：训练策略（预计2-3周，主要是跑实验）
+
+### 目标
+用不同的数据子集训练机器人策略，对比最终性能，验证筛选方法的有效性。
+
+### 策略选择
+使用ACT（Action Chunking Transformer），理由：
+- 开源，代码成熟
+- 对人类视频友好，支持从视觉+关键点输入训练
+- 训练速度比Diffusion Policy快
+
+如果你们组已经有用Diffusion Policy的经验，也可以用Diffusion Policy，逻辑完全一样。
+
+### 实验设计
+
+需要跑的实验组（每组都要跑，结果对比）：
+
+| 实验组 | 训练数据 | 说明 |
+|--------|----------|------|
+| Baseline-All | filtered/all/ | 全部数据，uniform mixing |
+| Baseline-Random30 | filtered/random30/ | 随机30%，对照 |
+| Ours-Top30 | filtered/top30/ | 我们的方法，top30% |
+| Ours-Top50 | filtered/top50/ | 我们的方法，top50% |
+| Ours-Top70 | filtered/top70/ | 我们的方法，top70% |
+| Ablation-GVLonly | filtered/gvl_only_top30/ | 消融：只用GVL |
+| Ablation-Motiononly | filtered/motion_only_top30/ | 消融：只用运动分 |
+
+### 输入格式适配
+
+人类视频没有机器人动作标签，有两种处理方式（选其中一种）：
+
+**方式A（推荐，更简单）：** 用MediaPipe提取的手部关键点作为"动作"标签，直接训练策略预测下一帧的手部关键点坐标。这绕开了动作标签缺失的问题，把手部运动预测当成策略的输出。在推理时，把手部关键点坐标转换成机器人末端执行器的目标位置。
+
+**方式B（如果你们组已有Phantom的环境）：** 用Phantom的数据编辑流程（手部检测+图像修复+虚拟机器人覆盖）把人类视频转换成机器人视角的视频，然后用标准的ACT训练。
+
+### 训练参数（参考值，需要根据实际数据调整）
+```yaml
+# configs/config.yaml
+training:
+  batch_size: 32
+  learning_rate: 1e-4
+  num_epochs: 100
+  chunk_size: 10        # ACT的动作序列长度
+  hidden_dim: 512
+  num_heads: 8
+  
+evaluation:
+  eval_every_n_epochs: 10
+  num_eval_episodes: 50  # 每次评估跑多少次
+```
+
+### 评估指标
+在验证集上评估：
+- **任务成功率**：完成任务的比例（最重要的指标）
+- **收敛速度**：达到80%成功率所需的训练epoch数
+- **平均完成时间**：成功完成任务的平均用时
+
+如果没有真实机器人，在仿真环境（RoboSuite或Isaac Gym）里评估也可以，论文里说清楚即可。
+
+---
+
+## 第七步：分析和可视化（预计3-5天）
+
+### 目标
+生成论文需要的图表和分析结果。
+
+### 具体代码任务
+
+**文件：`src/step7_evaluate.py` 和 `notebooks/analysis.ipynb`**
+
+#### 必须要有的图表
+
+**图1：主结果对比图**
+横轴：不同实验组（All, Random30, GVLonly, Motiononly, Ours-Top30, Ours-Top50）
+纵轴：任务成功率
+用条形图，加误差棒（跑3次取平均和标准差）
+
+**图2：数据效率曲线**
+横轴：训练epoch数
+纵轴：验证集成功率
+多条曲线：All数据 vs 我们的Top30% vs Random30%
+目标：展示用更少数据（Top30%）能更快达到更好的效果
+
+**图3：质量分数与策略提升的相关性**
+把每个视频的质量分数 vs 去掉该视频后策略性能下降多少，画散点图
+如果高分视频去掉后性能下降更多，说明我们的打分是有效的
+
+**图4：消融实验结果**
+对比只用GVL、只用运动分、两者结合的性能
+说明两个维度都有必要
+
+**图5：典型案例展示**
+选几个高分视频和低分视频的截图，直观展示筛选效果
+高分视频：进度曲线平滑递增，手部运动流畅
+低分视频：进度曲线抖动，手部运动混乱
+
+---
+
+## 整体时间线
+
+| 阶段 | 内容 | 预计时长 | 里程碑 |
+|------|------|----------|--------|
+| Week 1 | Step1：视频预处理 + 数据整理 | 3天 | 所有视频抽帧完成 |
+| Week 1-2 | Step2：GVL打分 | 4天 | 所有视频有GVL分数 |
+| Week 2 | Step3：运动流畅度打分 | 3天 | 所有视频有运动分数 |
+| Week 2 | Step4-5：合并分数+筛选 | 2天 | 多个数据子集准备好 |
+| Week 3-6 | Step6：训练策略+实验 | 3周 | 所有实验组跑完 |
+| Week 6-7 | Step7：分析可视化 | 1周 | 所有图表生成完 |
+| Week 7-10 | 写论文 | 3周 | 论文初稿完成 |
+
+---
+
+## 给Claude Code的具体指令
+
+按照以下顺序开发：
+
+1. 首先创建整个项目的目录结构
+2. 创建 `configs/config.yaml`，把所有可配置参数集中管理
+3. 依次实现 step1 到 step7 的Python脚本
+4. 每个脚本要有：命令行参数解析（argparse）、日志输出、进度条、断点续传
+5. 创建一个 `run_pipeline.sh`，一键运行全部步骤
+
+### 代码质量要求
+- 每个函数要有docstring说明输入输出
+- 关键步骤要有assert检查，防止数据格式错误
+- 所有路径从config.yaml读取，不要硬编码
+- 每个步骤结束后打印summary：处理了多少视频、成功多少、失败多少
+
+### 环境要求
+```
+Python >= 3.9
+torch >= 2.0
+opencv-python
+mediapipe
+google-generativeai
+numpy
+pandas
+matplotlib
+seaborn
+tqdm
+pyyaml
+```
+
+---
+
+## 论文投稿目标
+
+目标会议：**ICRA 2026**（截稿日期通常在9-10月）或 **IROS 2026**
+
+论文标题方向（供参考）：
+"Label-Free Quality Assessment for Human Demonstration Videos in Robot Imitation Learning"
+（无需标签的人类演示视频质量评估方法，用于机器人模仿学习）
+
+核心卖点：
+1. 第一个专门针对人类视频、不需要动作标签和机器人运行的质量评估方法
+2. 双维度：任务语义进度（GVL） + 运动流畅质量（关键点分析）
+3. 用更少数据（30%）达到和全部数据相当甚至更好的效果
+4. 直接针对工业界痛点（京东等大厂的数据浪费问题）
